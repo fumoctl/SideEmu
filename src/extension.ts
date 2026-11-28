@@ -156,6 +156,60 @@ export function activate(ctx: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage(`Screenshot failed: ${msg}`);
       }
     }),
+    vscode.commands.registerCommand('sidemu.copyFromDevice', async () => {
+      try {
+        const id = dm.resolveTargetDeviceId();
+        const text = await dm.getClipboard(id);
+        if (!text) {
+          void vscode.window.showInformationMessage(`Device clipboard on ${id} is empty.`);
+          return;
+        }
+        await vscode.env.clipboard.writeText(text);
+        void vscode.window.showInformationMessage(
+          `Copied ${text.length} character(s) from ${id} to host clipboard.`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Copy from device failed: ${msg}`);
+      }
+    }),
+    vscode.commands.registerCommand('sidemu.pasteToDevice', async () => {
+      try {
+        const id = dm.resolveTargetDeviceId();
+        const text = await vscode.env.clipboard.readText();
+        if (!text) {
+          void vscode.window.showInformationMessage('Host clipboard is empty.');
+          return;
+        }
+        await dm.pasteText(id, text);
+        provider.status('info', `Pasted ${text.length} char(s) to device`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Paste to device failed: ${msg}`);
+      }
+    }),
+    vscode.commands.registerCommand('sidemu.sendClipboardText', async () => {
+      try {
+        const id = dm.resolveTargetDeviceId();
+        const text = await vscode.window.showInputBox({
+          title: `Send / Paste Text to ${id}`,
+          placeHolder: 'Enter text or URL to copy to device clipboard and paste into focused field',
+        });
+        if (text === undefined) {
+          return;
+        }
+        if (text.length === 0) {
+          await dm.setClipboard(id, '');
+          provider.status('info', 'Cleared device clipboard');
+          return;
+        }
+        await dm.pasteText(id, text);
+        provider.status('info', `Pasted ${text.length} char(s) to device`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Send text failed: ${msg}`);
+      }
+    }),
     vscode.commands.registerCommand('sidemu.showLogs', () => {
       log.show(true);
     }),

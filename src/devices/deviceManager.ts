@@ -586,6 +586,55 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     await this.server.rpc('device.io.text', { deviceId, text });
   }
 
+  async fillText(deviceId: string, text: string): Promise<void> {
+    await this.server.rpc('device.io.fill', { deviceId, text });
+  }
+
+  async sendKeys(deviceId: string, keys: string[]): Promise<void> {
+    await this.server.rpc('device.io.keys', { deviceId, keys });
+  }
+
+  async getClipboard(deviceId: string): Promise<string> {
+    const res = await this.server.rpc<
+      string | { text?: string; content?: string; value?: string }
+    >('device.clipboard.get', { deviceId });
+    if (typeof res === 'string') {
+      return res;
+    }
+    return res?.text ?? res?.content ?? res?.value ?? '';
+  }
+
+  async setClipboard(deviceId: string, text: string): Promise<void> {
+    await this.server.rpc('device.clipboard.set', { deviceId, text });
+  }
+
+  async pasteText(deviceId: string, text: string): Promise<void> {
+    await this.setClipboard(deviceId, text);
+    const platform = await this.getPlatform(deviceId);
+    await this.sendKeys(deviceId, [platform === 'ios' ? 'cmd+v' : 'ctrl+v']);
+  }
+
+  async copyFromDevice(deviceId: string, triggerCopyKey = false): Promise<string> {
+    if (triggerCopyKey) {
+      const platform = await this.getPlatform(deviceId);
+      await this.sendKeys(deviceId, [platform === 'ios' ? 'cmd+c' : 'ctrl+c']);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return this.getClipboard(deviceId);
+  }
+
+  async cutFromDevice(deviceId: string): Promise<string> {
+    const platform = await this.getPlatform(deviceId);
+    await this.sendKeys(deviceId, [platform === 'ios' ? 'cmd+x' : 'ctrl+x']);
+    await new Promise((r) => setTimeout(r, 150));
+    return this.getClipboard(deviceId);
+  }
+
+  async selectAll(deviceId: string): Promise<void> {
+    const platform = await this.getPlatform(deviceId);
+    await this.sendKeys(deviceId, [platform === 'ios' ? 'cmd+a' : 'ctrl+a']);
+  }
+
   async pressButton(
     deviceId: string,
     button: HardwareButton | 'ENTER' | 'BACKSPACE',

@@ -234,6 +234,50 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
           await vscode.commands.executeCommand('sidemu.screenshot');
           return;
         }
+        case 'copyFromDevice': {
+          const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
+          const text = await this.dm.copyFromDevice(id, Boolean(msg.triggerCopyKey));
+          if (!text) {
+            this.status('info', 'Device clipboard is empty');
+            return;
+          }
+          await vscode.env.clipboard.writeText(text);
+          const preview = text.replace(/\s+/g, ' ').slice(0, 28);
+          this.status(
+            'info',
+            `Copied (${text.length} chars): "${preview}${text.length > 28 ? '…' : ''}"`,
+          );
+          return;
+        }
+        case 'cutFromDevice': {
+          const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
+          const text = await this.dm.cutFromDevice(id);
+          if (text) {
+            await vscode.env.clipboard.writeText(text);
+            this.status('info', `Cut ${text.length} char(s) from device`);
+          }
+          return;
+        }
+        case 'pasteFromHost': {
+          const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
+          const text = msg.text ?? (await vscode.env.clipboard.readText());
+          if (!text) {
+            this.status('info', 'Host clipboard is empty');
+            return;
+          }
+          await this.dm.pasteText(id, text);
+          this.status('info', `Pasted ${text.length} char(s) to device`);
+          return;
+        }
+        case 'promptSendText': {
+          await vscode.commands.executeCommand('sidemu.sendClipboardText');
+          return;
+        }
+        case 'selectAll': {
+          const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
+          await this.dm.selectAll(id);
+          return;
+        }
         case 'copyMcpConfig': {
           await vscode.commands.executeCommand('sidemu.copyMcpConfig');
           return;

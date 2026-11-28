@@ -6,7 +6,7 @@ Run and mirror **Android emulators, iOS simulators, and physical mobile devices*
 
 - **Zero-install `.vsix` packaging:** Bundles `mobilecli` v1.0.23 directly in `bin/` (verified by SHA-256) and bundles the extension host + `@modelcontextprotocol/sdk` + `zod` into `dist/extension.js` with `esbuild`. No `npm install -g` or `npx` downloads required at runtime.
 - **VSCodium-safe live video mirroring:** Streams MJPEG frames from `mobilecli` through an authenticated localhost bridge to `<canvas>` inside the Sidebar Webview (no H.264 / proprietary codecs required).
-- **Interactive input & platform-aware toolbar:** Normalized pointer taps, long presses, swipes, keyboard typing, special keys, and hardware buttons (`Home`, `Power`, `Vol+`, `Vol-`, plus Android-only `Back` and `App Switch`).
+- **Interactive input & platform-aware toolbar:** Normalized pointer taps, long presses, swipes, keyboard typing, special keys, two-way clipboard `Copy` / `Paste` (`Ctrl/Cmd+C`, `Ctrl/Cmd+V`, `Ctrl/Cmd+X`, `Ctrl/Cmd+A`), and hardware buttons (`Home`, `Power`, `Vol+`, `Vol-`, plus Android-only `Back` and `App Switch`).
 - **Live AI agent overlay:** Displays animated ripples/trails with an `AI` badge on the device canvas when an AI agent calls `tap` or `swipe` through the MCP server.
 - **Seamless terminal interception:** Sets `SIDEMU_ACTIVE=1` (`VSCODIUM_ANDROID_SIDEBAR=1`) in integrated terminals and prepends `shim/` to `PATH` so `emulator -avd ...` automatically runs headlessly (`-no-window`) inside the IDE and auto-focuses the sidebar when ready.
 - **Pure-TypeScript ADB tracker & macOS iOS poller:** Watches `127.0.0.1:5037` (`host:track-devices`) without `adb` version mismatches, and polls `mobilecli devices` for iOS Simulators/devices on macOS.
@@ -24,6 +24,11 @@ Run and mirror **Android emulators, iOS simulators, and physical mobile devices*
 | `Sidemu: Shut Down Active Device` | Shut down the currently active emulator or simulator |
 | `Sidemu: Refresh Devices` | Re-resolve environment (`direnv` / Nix), launch targets, and connected devices |
 | `Sidemu: Save Screenshot` | Save a PNG screenshot from the active device |
+| `Sidemu: Copy from Device Clipboard` | Copy the active device's clipboard text to your host clipboard |
+| `Sidemu: Paste to Device` | Copy your host clipboard to the active device and paste into the focused field |
+| `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or URL to copy to the active device and paste into the focused field |
+| `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or URL to copy to the device clipboard and paste into the focused field |
+| `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or a URL to copy and paste into the active device |
 | `Sidemu: Copy MCP Server Config` | Copy an HTTP MCP client config snippet (VS Code, Antigravity, or generic) |
 | `Sidemu: Show Logs` | Open the Sidemu output channel |
 
@@ -67,6 +72,8 @@ Sidemu hosts a Streamable HTTP MCP server at `http://127.0.0.1:45821/mcp` (or th
 - `swipe` — Swipes by coordinates or direction (optionally inside a container `@ref` or `text`), drawing a live `AI` trail overlay
 - `drag` — Holds and drags from `(x1, y1)` / `fromRef` / `fromText` to `(x2, y2)` / `toRef` / `toText`, drawing a live `AI` trail overlay
 - `type_text` — Types text into the focused field (with optional `submit`)
+- `fill_text` — Replaces the entire text of the focused field in one step (`""` clears it)
+- `get_clipboard` / `set_clipboard` — Reads or writes the device clipboard (with optional `copySelection`, `syncToHost`, `fromHost`, `paste`, and `submit`)
 - `press_key` — Presses `HOME`, `POWER`, `VOLUME_UP`, `VOLUME_DOWN`, `ENTER`, `BACKSPACE`, or Android-only `BACK` / `APP_SWITCH`
 - `get_orientation` / `set_orientation` — Reads or switches screen orientation (`portrait` / `landscape`)
 - `start_screen_recording` / `stop_screen_recording` — Starts and finalizes MP4 screen recordings on the host

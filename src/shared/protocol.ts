@@ -104,4 +104,9 @@ export type WebviewToExt =
   | { type: 'button'; button: HardwareButton }
   | { type: 'frameSize'; width: number; height: number }
   | { type: 'screenshot' }
+  | { type: 'copyFromDevice'; triggerCopyKey?: boolean }
+  | { type: 'cutFromDevice' }
+  | { type: 'pasteFromHost'; text?: string }
+  | { type: 'promptSendText' }
+  | { type: 'selectAll' }
   | { type: 'copyMcpConfig' };

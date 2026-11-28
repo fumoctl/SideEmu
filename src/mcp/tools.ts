@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import * as vscode from 'vscode';
 import { z } from 'zod';
 import { DeviceManager } from '../devices/deviceManager';
 import { NIX_FLAKE_GUIDE_MD, NIX_FLAKE_GUIDE_URI } from '../docs/nixFlakeGuide';
@@ -158,6 +159,9 @@ const BATCH_STEP_SCHEMA = z.object({
       'swipe',
       'drag',
       'type_text',
+      'fill_text',
+      'get_clipboard',
+      'set_clipboard',
       'press_key',
       'open_url',
       'launch_app',
@@ -210,7 +214,23 @@ const BATCH_STEP_SCHEMA = z.object({
     .max(400)
     .optional()
     .describe('Delay in ms between taps in double_tap (default 60).'),
-  submit: z.boolean().optional().describe('Press ENTER after type_text.'),
+  submit: z.boolean().optional().describe('Press ENTER after type_text / set_clipboard.'),
+  paste: z
+    .boolean()
+    .optional()
+    .describe('For set_clipboard: also paste into the focused field (ctrl+v / cmd+v).'),
+  fromHost: z
+    .boolean()
+    .optional()
+    .describe('For set_clipboard: read text from the host IDE/OS clipboard.'),
+  copySelection: z
+    .boolean()
+    .optional()
+    .describe('For get_clipboard: send ctrl+c / cmd+c before reading.'),
+  syncToHost: z
+    .boolean()
+    .optional()
+    .describe('For get_clipboard: also write the text to the host IDE/OS clipboard.'),
   key: PRESS_KEY_ENUM.optional().describe('Hardware or navigation key for press_key.'),
   url: z.string().optional().describe('URL or deep link for open_url.'),
   bundleId: z
@@ -899,6 +919,135 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
   );
 
   server.registerTool(
+    'fill_text',
+    {
+      title: 'Fill Text',
+      description:
+        'Replace the entire text of the currently focused input field in one step (pass "" to clear it).',
+      inputSchema: {
+        deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
+        text: z.string().describe('Replacement text for the focused field ("" clears the field).'),
+      },
+    },
+    async ({ deviceId, text }) => {
+      try {
+        const id = dm.resolveTargetDeviceId(deviceId);
+        await dm.fillText(id, text);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: text
+                ? `Filled focused field with ${text.length} character(s) on ${id}.`
+                : `Cleared focused field on ${id}.`,
+            },
+          ],
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_clipboard',
+    {
+      title: 'Get Clipboard',
+      description:
+        'Read text from the emulator/device clipboard (optionally sending Ctrl+C / Cmd+C first to copy highlighted selection, and optionally syncing to the host clipboard).',
+      inputSchema: {
+        deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
+        copySelection: z
+          .boolean()
+          .optional()
+          .describe('Send Ctrl+C (Android) or Cmd+C (iOS) before reading the device clipboard.'),
+        syncToHost: z
+          .boolean()
+          .optional()
+          .describe('Also write the device clipboard text to the host IDE/OS clipboard.'),
+      },
+    },
+    async ({ deviceId, copySelection, syncToHost }) => {
+      try {
+        const id = dm.resolveTargetDeviceId(deviceId);
+        const text = await dm.copyFromDevice(id, Boolean(copySelection));
+        if (syncToHost) {
+          await vscode.env.clipboard.writeText(text);
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: text
+                ? `Device clipboard (${text.length} chars)${syncToHost ? ' [synced to host]' : ''}:\n${text}`
+                : `Device clipboard on ${id} is empty.`,
+            },
+          ],
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'set_clipboard',
+    {
+      title: 'Set / Paste Clipboard',
+      description:
+        'Copy text (or the host clipboard) into the emulator/device clipboard, and optionally paste it (Ctrl+V / Cmd+V) directly into the focused input field.',
+      inputSchema: {
+        deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
+        text: z
+          .string()
+          .optional()
+          .describe('Text to write to the device clipboard (required unless fromHost is true).'),
+        fromHost: z
+          .boolean()
+          .optional()
+          .describe('Read text from the host IDE/OS clipboard instead of the text parameter.'),
+        paste: z
+          .boolean()
+          .default(false)
+          .describe(
+            'Also send Ctrl+V (Android) or Cmd+V (iOS) to paste immediately into the focused field.',
+          ),
+        submit: z
+          .boolean()
+          .optional()
+          .describe('Press ENTER after pasting.'),
+      },
+    },
+    async ({ deviceId, text, fromHost, paste, submit }) => {
+      try {
+        if ((text !== undefined) === Boolean(fromHost)) {
+          throw new Error('Provide either "text" or "fromHost: true" (not both).');
+        }
+        const id = dm.resolveTargetDeviceId(deviceId);
+        const value = fromHost ? await vscode.env.clipboard.readText() : text!;
+        if (paste) {
+          await dm.pasteText(id, value);
+        } else {
+          await dm.setClipboard(id, value);
+        }
+        if (submit) {
+          await dm.pressButton(id, 'ENTER');
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `${paste ? 'Copied and pasted' : 'Copied to device clipboard'} (${value.length} chars)${submit ? ' and pressed ENTER' : ''} on ${id}.`,
+            },
+          ],
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'press_key',
     {
       title: 'Press Key',
@@ -1063,7 +1212,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
     {
       title: 'Batch Actions',
       description:
-        'Execute an ordered sequence of device interactions (tap, double_tap, long_press, swipe, drag, type_text, press_key, open_url, launch_app, terminate_app, clear_app_data, set_orientation, wait, get_ui_elements, get_screenshot) in a single MCP tool call.',
+        'Execute an ordered sequence of device interactions (tap, double_tap, long_press, swipe, drag, type_text, fill_text, get_clipboard, set_clipboard, press_key, open_url, launch_app, terminate_app, clear_app_data, set_orientation, wait, get_ui_elements, get_screenshot) in a single MCP tool call.',
       inputSchema: {
         deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
         stopOnError: z
@@ -1192,6 +1341,44 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
                 }
                 logLines.push(
                   `${prefix} Typed ${step.text.length} character(s)${step.submit ? ' + ENTER' : ''}`,
+                );
+                break;
+              }
+              case 'fill_text': {
+                if (step.text === undefined) {
+                  throw new Error('"text" is required for fill_text.');
+                }
+                await dm.fillText(id, step.text);
+                logLines.push(`${prefix} Filled focused field (${step.text.length} character(s))`);
+                break;
+              }
+              case 'get_clipboard': {
+                const clip = await dm.copyFromDevice(id, Boolean(step.copySelection));
+                if (step.syncToHost) {
+                  await vscode.env.clipboard.writeText(clip);
+                }
+                logLines.push(`${prefix} Read clipboard (${clip.length} character(s))`);
+                extraBlocks.push({
+                  type: 'text',
+                  text: `=== Step ${i + 1} Clipboard ===\n${clip || '(empty)'}`,
+                });
+                break;
+              }
+              case 'set_clipboard': {
+                if ((step.text !== undefined) === Boolean(step.fromHost)) {
+                  throw new Error('Provide either "text" or "fromHost: true" for set_clipboard.');
+                }
+                const val = step.fromHost ? await vscode.env.clipboard.readText() : step.text!;
+                if (step.paste) {
+                  await dm.pasteText(id, val);
+                } else {
+                  await dm.setClipboard(id, val);
+                }
+                if (step.submit) {
+                  await dm.pressButton(id, 'ENTER');
+                }
+                logLines.push(
+                  `${prefix} ${step.paste ? 'Pasted' : 'Set clipboard'} (${val.length} character(s))${step.submit ? ' + ENTER' : ''}`,
                 );
                 break;
               }

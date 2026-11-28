@@ -114,10 +114,23 @@ const screenshotBtn = el('button', 'btn icon-btn', '📷');
 screenshotBtn.type = 'button';
 screenshotBtn.title = 'Save Screenshot';
 
+const copyBtn = el('button', 'btn icon-btn', '📋↑');
+copyBtn.type = 'button';
+copyBtn.title = 'Copy device clipboard to host (Ctrl/Cmd+C on screen)';
+
+const pasteBtn = el('button', 'btn icon-btn', '📋↓');
+pasteBtn.type = 'button';
+pasteBtn.title = 'Paste host clipboard to device (Ctrl/Cmd+V on screen)';
+
+const sendTextBtn = el('button', 'btn icon-btn', '⌨');
+sendTextBtn.type = 'button';
+sendTextBtn.title = 'Type / Paste custom text into device…';
+
 const mcpPill = el('button', 'mcp-pill', 'MCP: starting…');
 mcpPill.type = 'button';
 mcpPill.title = 'Copy MCP Server Config';
 
+row2.classList.add('wrap');
 row2.append(
   backBtn,
   homeBtn,
@@ -126,6 +139,9 @@ row2.append(
   volUpBtn,
   volDownBtn,
   screenshotBtn,
+  copyBtn,
+  pasteBtn,
+  sendTextBtn,
   mcpPill,
 );
 toolbar.append(row1, row2);
@@ -167,6 +183,7 @@ let decoding = false;
 
 let textBuffer = '';
 let textFlushTimer: number | null = null;
+let statusDismissTimer: number | null = null;
 
 let dragState: {
   pointerId: number;
@@ -295,7 +312,18 @@ function renderState(): void {
   appSwitchBtn.classList.toggle('hidden', isIos);
 
   const controlsDisabled = !attached;
-  for (const btn of [backBtn, homeBtn, appSwitchBtn, powerBtn, volUpBtn, volDownBtn, screenshotBtn]) {
+  for (const btn of [
+    backBtn,
+    homeBtn,
+    appSwitchBtn,
+    powerBtn,
+    volUpBtn,
+    volDownBtn,
+    screenshotBtn,
+    copyBtn,
+    pasteBtn,
+    sendTextBtn,
+  ]) {
     btn.disabled = controlsDisabled;
   }
 
@@ -413,7 +441,7 @@ async function drainFrameQueue(): Promise<void> {
           break;
         }
         reconnectBackoffMs = 1000;
-        if (!currentState.busy) {
+        if (!currentState.busy && statusDismissTimer === null) {
           setMessage('hidden');
         }
         if (bitmap.width !== frameW || bitmap.height !== frameH) {
@@ -698,6 +726,18 @@ screenshotBtn.addEventListener('click', () => {
   vscode.postMessage({ type: 'screenshot' });
 });
 
+copyBtn.addEventListener('click', () => {
+  vscode.postMessage({ type: 'copyFromDevice' });
+});
+
+pasteBtn.addEventListener('click', () => {
+  vscode.postMessage({ type: 'pasteFromHost' });
+});
+
+sendTextBtn.addEventListener('click', () => {
+  vscode.postMessage({ type: 'promptSendText' });
+});
+
 mcpPill.addEventListener('click', () => {
   vscode.postMessage({ type: 'copyMcpConfig' });
 });
@@ -820,6 +860,33 @@ screenCanvas.addEventListener('keydown', (ev: KeyboardEvent) => {
   if (!attached) {
     return;
   }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+    const key = ev.key.toLowerCase();
+    if (key === 'v') {
+      ev.preventDefault();
+      flushTextBuffer();
+      vscode.postMessage({ type: 'pasteFromHost' });
+      return;
+    }
+    if (key === 'c') {
+      ev.preventDefault();
+      flushTextBuffer();
+      vscode.postMessage({ type: 'copyFromDevice', triggerCopyKey: true });
+      return;
+    }
+    if (key === 'x') {
+      ev.preventDefault();
+      flushTextBuffer();
+      vscode.postMessage({ type: 'cutFromDevice' });
+      return;
+    }
+    if (key === 'a') {
+      ev.preventDefault();
+      flushTextBuffer();
+      vscode.postMessage({ type: 'selectAll' });
+      return;
+    }
+  }
   const special = SPECIAL_KEYS[ev.key];
   if (special) {
     ev.preventDefault();
@@ -841,12 +908,10 @@ screenCanvas.addEventListener('paste', (ev: ClipboardEvent) => {
   if (!attached) {
     return;
   }
+  ev.preventDefault();
+  flushTextBuffer();
   const text = ev.clipboardData?.getData('text');
-  if (text) {
-    ev.preventDefault();
-    flushTextBuffer();
-    vscode.postMessage({ type: 'text', text });
-  }
+  vscode.postMessage(text ? { type: 'pasteFromHost', text } : { type: 'pasteFromHost' });
 });
 
 // Extension -> Webview messages
@@ -900,7 +965,20 @@ window.addEventListener('message', (event: MessageEvent<ExtToWebview>) => {
       break;
     }
     case 'status': {
-      setMessage(msg.level, msg.text, msg.level === 'progress' && Boolean(attached));
+      if (statusDismissTimer !== null) {
+        window.clearTimeout(statusDismissTimer);
+        statusDismissTimer = null;
+      }
+      const subtle = Boolean(attached) && msg.level !== 'error';
+      setMessage(msg.level, msg.text, subtle);
+      if (subtle && msg.level === 'info') {
+        statusDismissTimer = window.setTimeout(() => {
+          statusDismissTimer = null;
+          if (!currentState.busy) {
+            setMessage('hidden');
+          }
+        }, 2000);
+      }
       break;
     }
   }
