@@ -5,6 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish packaged VSIXs to VS Code Marketplace and Open VSX'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   package:
@@ -56,8 +64,11 @@ jobs:
 
   publish:
     needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,11 +89,11 @@ jobs:
           merge-multiple: true
           path: dist-vsix
 
+      - name: Publish to VS Code Marketplace (OIDC)
+        run: npx vsce publish --oidc --skip-duplicate --packagePath dist-vsix/*.vsix
+
       - name: Publish to Open VSX
+        if: env.OVSX_PAT != ''
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          set -euo pipefail
-          for f in dist-vsix/*.vsix; do
-            npx ovsx publish --packagePath "$f" -p "$OVSX_PAT"
-          done
+        run: npx ovsx publish --skip-duplicate --packagePath dist-vsix/*.vsix -p "$OVSX_PAT"

@@ -9,7 +9,7 @@ export function getNixFlakeGuide(): string {
   if (cachedGuide !== null) {
     return cachedGuide;
   }
-  for (const rel of ['../README.md', '../../README.md', 'README.md']) {
+  for (const rel of ['../README.md', '../readme.md', '../../README.md', '../../readme.md', 'README.md', 'readme.md']) {
     const candidate = path.resolve(__dirname, rel);
     try {
       const md = fs.readFileSync(candidate, 'utf8');

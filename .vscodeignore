@@ -6,4 +6,5 @@
 !package.json
 !README.md
 !LICENSE
+dist/*.map
 dist/**/*.map

@@ -2,7 +2,7 @@
   "name": "sidemu",
   "displayName": "Sidemu",
   "description": "Run and mirror Android emulators, iOS simulators, and mobile devices in the VSCodium / VS Code sidebar with a bundled MCP server and Nix flake support.",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "publisher": "fumoctl",
   "license": "MIT",
   "repository": {

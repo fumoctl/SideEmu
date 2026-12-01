@@ -1,7 +1,14 @@
+import fs from 'node:fs';
 import * as esbuild from 'esbuild';
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
+
+if (production) {
+  for (const map of ['dist/extension.js.map', 'dist/webview.js.map']) {
+    fs.rmSync(map, { force: true });
+  }
+}
 
 const sharedOptions = {
   bundle: true,

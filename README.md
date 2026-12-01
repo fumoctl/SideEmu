@@ -2,6 +2,10 @@
 
 Run and mirror **Android emulators, iOS simulators, and physical mobile devices** directly inside a **VSCodium / VS Code Sidebar Webview** (draggable to the Secondary Sidebar), with zero external CLI installs, an **embedded Streamable HTTP MCP server** for AI agents, and first-class **Nix flake / `direnv`** support.
 
+https://open-vsx.org/extension/fumoctl/sidemu
+
+
+
 ## Features
 
 - **Zero-install `.vsix` packaging:** Bundles `mobilecli` v1.0.23 directly in `bin/` (verified by SHA-256) and bundles the extension host + `@modelcontextprotocol/sdk` + `zod` into `dist/extension.js` with `esbuild`. No `npm install -g` or `npx` downloads required at runtime.
@@ -312,11 +316,11 @@ Sidemu never caches `PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or `ANDROID_AVD_
 direnv allow
 npm install
 npm run build           # Fetches host mobilecli v1.0.23 and builds dist/
-npm run package:host    # Builds dist-vsix/sidemu-<host>-0.1.5.vsix
+npm run package:host    # Builds dist-vsix/sidemu-<host>-0.2.0.vsix
 npm run package:all     # Builds all 6 platform .vsix targets
 ```
 
-CI builds all 6 platform targets and publishes tagged releases (`v*`) to Open VSX via `.github/workflows/release.yml` using the `OVSX_PAT` repository secret.
+CI builds all 6 platform targets and publishes tagged releases (`v*`) to the VS Code Marketplace (via GitHub Actions OIDC Trusted Publishing) and Open VSX (via `OVSX_PAT`) in `.github/workflows/release.yml`.
 
 ## Licensing
 
