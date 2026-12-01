@@ -4,6 +4,8 @@ Run and mirror **Android emulators, iOS simulators, and physical mobile devices*
 
 https://open-vsx.org/extension/fumoctl/sidemu
 
+https://marketplace.visualstudio.com/items?itemName=fumoctl.sidemu
+
 
 
 ## Features
