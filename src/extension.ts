@@ -29,6 +29,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
   );
 
   const shimDir = path.join(ctx.extensionPath, 'shim');
+  ensureExecutable(path.join(shimDir, 'adb'));
   ensureExecutable(path.join(shimDir, 'emulator'));
   try {
     ensureExecutable(resolveMobilecliPath(ctx));
@@ -47,11 +48,13 @@ export function activate(ctx: vscode.ExtensionContext): void {
   const server = new MobileCliServer(ctx);
   const tracker = new AdbTracker();
   const poller = new IosPoller(server);
-  const dm = new DeviceManager(server, tracker, poller);
+  const dm = new DeviceManager(server, tracker);
   const bridge = new StreamBridge(server, dm);
   const provider = new SidemuViewProvider(ctx, dm, bridge);
   const mcpHost = new McpHost(version, dm, {
     focus: () => provider.focus(),
+    attach: (id) => provider.attach(id),
+    detach: (reason, id) => provider.detach(reason, id),
   });
 
   activeServices = { mcpHost, bridge, tracker, poller, dm, server };
@@ -133,8 +136,13 @@ export function activate(ctx: vscode.ExtensionContext): void {
         void vscode.window.showInformationMessage('No running emulator or simulator to shut down.');
         return;
       }
-      provider.detach('Shutting down device…');
-      await dm.shutdown(targetId);
+      try {
+        provider.detach('Shutting down device…', targetId);
+        await dm.shutdown(targetId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Sidemu shutdown failed: ${msg}`);
+      }
     }),
     vscode.commands.registerCommand('sidemu.screenshot', async () => {
       try {
@@ -240,12 +248,34 @@ export function activate(ctx: vscode.ExtensionContext): void {
     }),
   );
 
-  const flakeWatcher = vscode.workspace.createFileSystemWatcher('**/flake.{nix,lock}');
+  const registerRootWatchers = (): vscode.Disposable[] =>
+    (vscode.workspace.workspaceFolders ?? []).flatMap((folder) => {
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(folder, '{flake.nix,flake.lock,.envrc}'),
+      );
+      const onEnvChange = () => void dm.refresh({ resolveEnvironment: true });
+      return [
+        watcher,
+        watcher.onDidCreate(onEnvChange),
+        watcher.onDidChange(onEnvChange),
+        watcher.onDidDelete(onEnvChange),
+      ];
+    });
+
+  let rootWatchers = registerRootWatchers();
   ctx.subscriptions.push(
-    flakeWatcher,
-    flakeWatcher.onDidCreate(() => void dm.refresh({ resolveEnvironment: true })),
-    flakeWatcher.onDidChange(() => void dm.refresh({ resolveEnvironment: true })),
-    flakeWatcher.onDidDelete(() => void dm.refresh({ resolveEnvironment: true })),
+    new vscode.Disposable(() => {
+      for (const d of rootWatchers) {
+        d.dispose();
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      for (const d of rootWatchers) {
+        d.dispose();
+      }
+      rootWatchers = registerRootWatchers();
+      void dm.refresh({ resolveEnvironment: true });
+    }),
   );
 
   dm.on('changed', () => {
@@ -314,7 +344,7 @@ export async function deactivate(): Promise<void> {
     .get<boolean>('shutdownOnExit', true);
 
   if (shutdownOnExit) {
-    await services.dm.shutdownBootedDevices(3000);
+    await services.dm.shutdownBootedDevices(1800);
   }
 
   await services.server.stop({ stopDaemon: true });

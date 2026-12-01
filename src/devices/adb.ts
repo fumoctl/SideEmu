@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
-import * as vscode from 'vscode';
+import type * as vscode from 'vscode';
 
 function encodeAdbPacket(cmd: string): Buffer {
   const payload = Buffer.from(cmd, 'utf8');

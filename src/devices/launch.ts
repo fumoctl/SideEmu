@@ -4,7 +4,7 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import { workspaceRoot } from '../env';
 import { log } from '../log';
-import { execFileText, which } from '../proc';
+import { captureOutputTail, execFileText, which } from '../proc';
 import { LaunchTarget } from '../shared/protocol';
 
 function nixSystem(): string | null {
@@ -109,27 +109,15 @@ export function spawnLaunch(
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  let tail = '';
-  const appendTail = (chunk: Buffer, isErr: boolean) => {
-    const text = chunk.toString('utf8');
-    tail = (tail + text).slice(-2048);
-    const trimmed = text.trim();
-    if (trimmed) {
-      if (isErr) {
-        log.warn(`[launch] ${trimmed}`);
-      } else {
-        log.info(`[launch] ${trimmed}`);
-      }
+  const outputTail = captureOutputTail(child, (line, isErr) => {
+    if (isErr) {
+      log.warn(`[launch] ${line}`);
+    } else {
+      log.info(`[launch] ${line}`);
     }
-  };
+  });
 
-  child.stdout?.on('data', (c: Buffer) => appendTail(c, false));
-  child.stderr?.on('data', (c: Buffer) => appendTail(c, true));
-
-  return {
-    child,
-    outputTail: () => tail.trim(),
-  };
+  return { child, outputTail };
 }
 
 export function killLaunchProcess(child: ChildProcess): void {

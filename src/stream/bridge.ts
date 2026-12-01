@@ -24,6 +24,7 @@ export class StreamBridge implements vscode.Disposable {
   private _port: number | null = null;
   private activeUpstream: http.IncomingMessage | null = null;
   private activeResponses = new Set<http.ServerResponse>();
+  private streamSeq = 0;
 
   constructor(
     private readonly mobilecli: MobileCliServer,
@@ -103,10 +104,8 @@ export class StreamBridge implements vscode.Disposable {
       return;
     }
 
-    if (this.activeUpstream) {
-      this.activeUpstream.destroy();
-      this.activeUpstream = null;
-    }
+    const seq = ++this.streamSeq;
+    this.closeUpstream();
 
     const cfg = vscode.workspace.getConfiguration('sidemu');
     const quality = cfg.get<number>('streamQuality', 70);
@@ -114,11 +113,11 @@ export class StreamBridge implements vscode.Disposable {
 
     try {
       const upstream = await this.mobilecli.openStream(deviceId, { quality, scale });
-      if (res.destroyed || req.destroyed) {
+      if (seq !== this.streamSeq || res.destroyed || req.destroyed) {
         upstream.destroy();
         return;
       }
-
+      this.closeUpstream();
       this.activeUpstream = upstream;
       this.activeResponses.add(res);
 
@@ -160,11 +159,15 @@ export class StreamBridge implements vscode.Disposable {
     }
   }
 
-  dispose(): void {
+  private closeUpstream(): void {
     if (this.activeUpstream) {
       this.activeUpstream.destroy();
       this.activeUpstream = null;
     }
+  }
+
+  dispose(): void {
+    this.closeUpstream();
     for (const res of this.activeResponses) {
       res.destroy();
     }

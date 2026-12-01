@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+new_path=""
+old_ifs=$IFS
+IFS=:
+for entry in ${PATH:-}; do
+  if [ "$entry" != "$self_dir" ] && [ -n "$entry" ]; then
+    if [ -z "$new_path" ]; then
+      new_path=$entry
+    else
+      new_path="$new_path:$entry"
+    fi
+  fi
+done
+IFS=$old_ifs
+PATH=$new_path
+export PATH
+
+real=${SIDEMU_REAL_ADB:-}
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  sdk_dir=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+  if [ -n "$sdk_dir" ] && [ -x "$sdk_dir/platform-tools/adb" ]; then
+    real="$sdk_dir/platform-tools/adb"
+  else
+    real=$(command -v adb 2>/dev/null || true)
+  fi
+fi
+
+if [ -z "$real" ]; then
+  echo "sidemu adb shim: real 'adb' binary not found in PATH or ANDROID_HOME/ANDROID_SDK_ROOT" >&2
+  exit 127
+fi
+
+case "$real" in
+  /nix/store/*) exec "$real" "$@" ;;
+esac
+
+if [ -e /etc/NIXOS ] && ! "$real" version >/dev/null 2>&1; then
+  alien=$(command -v nix-alien 2>/dev/null || true)
+  if [ -z "$alien" ] && [ -x /run/current-system/sw/bin/nix-alien ]; then
+    alien=/run/current-system/sw/bin/nix-alien
+  fi
+  if [ -n "$alien" ]; then
+    exec "$alien" -s -c '^[^.]+\.out$' -p stdenv.cc.cc -p zlib "$real" "$@"
+  fi
+fi
+
+exec "$real" "$@"

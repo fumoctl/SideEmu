@@ -1,3 +1,4 @@
+import { MjpegParser } from '../shared/mjpeg';
 import {
   ExtToWebview,
   HardwareButton,
@@ -110,6 +111,10 @@ const volDownBtn = el('button', 'btn icon-btn', '🔊-');
 volDownBtn.type = 'button';
 volDownBtn.title = 'Volume Down';
 
+const rotateBtn = el('button', 'btn icon-btn', '↷');
+rotateBtn.type = 'button';
+rotateBtn.title = 'Rotate Screen (Portrait / Landscape)';
+
 const screenshotBtn = el('button', 'btn icon-btn', '📷');
 screenshotBtn.type = 'button';
 screenshotBtn.title = 'Save Screenshot';
@@ -138,6 +143,7 @@ row2.append(
   powerBtn,
   volUpBtn,
   volDownBtn,
+  rotateBtn,
   screenshotBtn,
   copyBtn,
   pasteBtn,
@@ -319,6 +325,7 @@ function renderState(): void {
     powerBtn,
     volUpBtn,
     volDownBtn,
+    rotateBtn,
     screenshotBtn,
     copyBtn,
     pasteBtn,
@@ -378,33 +385,6 @@ function clearStream(): void {
   pendingFrame = null;
 }
 
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  if (a.length === 0) {
-    return b;
-  }
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
-}
-
-function findSequence(buf: Uint8Array, seq: number[], start = 0): number {
-  const limit = buf.length - seq.length;
-  for (let i = start; i <= limit; i += 1) {
-    let match = true;
-    for (let j = 0; j < seq.length; j += 1) {
-      if (buf[i + j] !== seq[j]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      return i;
-    }
-  }
-  return -1;
-}
-
 function handlePreambleText(bytes: Uint8Array): void {
   if (bytes.length === 0) {
     return;
@@ -434,7 +414,7 @@ async function drainFrameQueue(): Promise<void> {
       const frame = pendingFrame;
       pendingFrame = null;
       try {
-        const blob = new Blob([frame.slice().buffer], { type: 'image/jpeg' });
+        const blob = new Blob([frame as Uint8Array<ArrayBuffer>], { type: 'image/jpeg' });
         const bitmap = await createImageBitmap(blob);
         if (!attached) {
           bitmap.close();
@@ -488,43 +468,15 @@ async function runStream(targetDeviceId: string, streamUrl: string): Promise<voi
     }
 
     const reader = res.body.getReader();
-    let buffer: Uint8Array = new Uint8Array(0);
+    const parser = new MjpegParser(enqueueFrame, handlePreambleText);
 
     while (!controller.signal.aborted) {
       const { value, done } = await reader.read();
       if (done) {
         break;
       }
-      if (!value || value.length === 0) {
-        continue;
-      }
-
-      buffer = concatBytes(buffer, value);
-      if (buffer.length > 16 * 1024 * 1024) {
-        buffer = new Uint8Array(0);
-        continue;
-      }
-
-      while (true) {
-        const soi = findSequence(buffer, [0xff, 0xd8, 0xff]);
-        if (soi === -1) {
-          if (buffer.length > 2048) {
-            handlePreambleText(buffer.subarray(0, buffer.length - 3));
-            buffer = buffer.subarray(buffer.length - 3);
-          }
-          break;
-        }
-        if (soi > 0) {
-          handlePreambleText(buffer.subarray(0, soi));
-          buffer = buffer.subarray(soi);
-        }
-        const eoi = findSequence(buffer, [0xff, 0xd9], 3);
-        if (eoi === -1) {
-          break;
-        }
-        const frame = buffer.slice(0, eoi + 2);
-        buffer = buffer.subarray(eoi + 2);
-        enqueueFrame(frame);
+      if (value && value.length > 0) {
+        parser.push(value);
       }
     }
   } catch (err) {
@@ -722,6 +674,10 @@ bindButton(powerBtn, 'POWER');
 bindButton(volUpBtn, 'VOLUME_UP');
 bindButton(volDownBtn, 'VOLUME_DOWN');
 
+rotateBtn.addEventListener('click', () => {
+  vscode.postMessage({ type: 'rotate' });
+});
+
 screenshotBtn.addEventListener('click', () => {
   vscode.postMessage({ type: 'screenshot' });
 });
@@ -856,8 +812,19 @@ function flushTextBuffer(): void {
   }
 }
 
+function queueTextInput(str: string): void {
+  if (!str) {
+    return;
+  }
+  textBuffer += str;
+  if (textFlushTimer !== null) {
+    window.clearTimeout(textFlushTimer);
+  }
+  textFlushTimer = window.setTimeout(flushTextBuffer, 60);
+}
+
 screenCanvas.addEventListener('keydown', (ev: KeyboardEvent) => {
-  if (!attached) {
+  if (!attached || ev.isComposing || ev.key === 'Dead') {
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
@@ -894,14 +861,18 @@ screenCanvas.addEventListener('keydown', (ev: KeyboardEvent) => {
     vscode.postMessage({ type: 'key', key: special });
     return;
   }
-  if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+  const isAltGraph = ev.getModifierState('AltGraph') || (ev.ctrlKey && ev.altKey);
+  if (ev.key.length === 1 && !ev.metaKey && ((!ev.ctrlKey && !ev.altKey) || isAltGraph)) {
     ev.preventDefault();
-    textBuffer += ev.key;
-    if (textFlushTimer !== null) {
-      window.clearTimeout(textFlushTimer);
-    }
-    textFlushTimer = window.setTimeout(flushTextBuffer, 60);
+    queueTextInput(ev.key);
   }
+});
+
+screenCanvas.addEventListener('compositionend', (ev: CompositionEvent) => {
+  if (!attached || !ev.data) {
+    return;
+  }
+  queueTextInput(ev.data);
 });
 
 screenCanvas.addEventListener('paste', (ev: ClipboardEvent) => {

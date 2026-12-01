@@ -20,7 +20,6 @@ import {
 } from '../shared/protocol';
 import { adbShell, AdbTracker } from './adb';
 import { discoverLocalAvds, LocalAvd, spawnLocalAvd } from './avd';
-import { IosPoller } from './iosPoller';
 import { detectLaunchTargets, killLaunchProcess, spawnLaunch } from './launch';
 
 interface RawMobilecliDevice {
@@ -210,6 +209,7 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
   public busy: string | null = null;
 
   private readonly screenSizes = new Map<string, { width: number; height: number }>();
+  private readonly orientations = new Map<string, DeviceOrientation>();
   private readonly lastSnapshots = new Map<string, ScreenElement[]>();
   private lastFrame: { width: number; height: number } | null = null;
   private readonly bootedBySidemu = new Set<string>();
@@ -227,15 +227,27 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
   constructor(
     private readonly server: MobileCliServer,
     private readonly adbTracker: AdbTracker,
-    private readonly iosPoller?: IosPoller,
   ) {
     super();
-    void this.iosPoller;
   }
 
   setLastFrameSize(width: number, height: number): void {
-    if (width > 0 && height > 0) {
-      this.lastFrame = { width, height };
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    const prev = this.lastFrame;
+    this.lastFrame = { width, height };
+    const nextOrient: DeviceOrientation = width > height ? 'landscape' : 'portrait';
+    if (this.activeId) {
+      const prevOrient = this.orientations.get(this.activeId);
+      const flipped =
+        (prev !== null && prev.width > prev.height !== width > height) ||
+        (prevOrient !== undefined && prevOrient !== nextOrient);
+      this.orientations.set(this.activeId, nextOrient);
+      if (flipped) {
+        this.screenSizes.delete(this.activeId);
+        this.lastSnapshots.delete(this.activeId);
+      }
     }
   }
 
@@ -252,7 +264,7 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     }, delayMs);
   }
 
-  async refresh(opts: { resolveEnvironment: boolean }): Promise<void> {
+  async refresh(opts: { resolveEnvironment: boolean; force?: boolean }): Promise<void> {
     if (this.disposed) {
       return;
     }
@@ -261,8 +273,11 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     }
     if (this.refreshInFlight) {
       await this.refreshInFlight;
-      if (!this.pendingResolveEnv) {
+      if (!this.pendingResolveEnv && !opts.force) {
         return;
+      }
+      while (this.refreshInFlight) {
+        await this.refreshInFlight;
       }
     }
 
@@ -331,6 +346,11 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
       for (const cachedId of this.screenSizes.keys()) {
         if (!currentOnlineIds.has(cachedId)) {
           this.screenSizes.delete(cachedId);
+        }
+      }
+      for (const cachedId of this.orientations.keys()) {
+        if (!currentOnlineIds.has(cachedId)) {
+          this.orientations.delete(cachedId);
         }
       }
       for (const cachedId of this.lastSnapshots.keys()) {
@@ -421,7 +441,7 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     return info.device?.platform === 'ios' ? 'ios' : 'android';
   }
 
-  async screenSize(deviceId: string): Promise<{ width: number; height: number }> {
+  private async rawScreenSize(deviceId: string): Promise<{ width: number; height: number }> {
     const cached = this.screenSizes.get(deviceId);
     if (cached) {
       return cached;
@@ -440,6 +460,40 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     return size;
   }
 
+  async screenSize(
+    deviceId: string,
+    frameW?: number,
+    frameH?: number,
+  ): Promise<{ width: number; height: number }> {
+    const raw = await this.rawScreenSize(deviceId);
+    let landscape: boolean;
+    if (frameW && frameH && frameW > 0 && frameH > 0) {
+      landscape = frameW > frameH;
+    } else if (deviceId === this.activeId && this.lastFrame) {
+      landscape = this.lastFrame.width > this.lastFrame.height;
+    } else {
+      let orient = this.orientations.get(deviceId);
+      if (!orient) {
+        try {
+          const current = await this.getOrientation(deviceId);
+          if (current.startsWith('landscape')) {
+            orient = 'landscape';
+          } else if (current.startsWith('portrait')) {
+            orient = 'portrait';
+          }
+          if (orient) {
+            this.orientations.set(deviceId, orient);
+          }
+        } catch {
+          // Fall back to raw screen dimensions
+        }
+      }
+      landscape = orient ? orient === 'landscape' : raw.width > raw.height;
+    }
+    const rawLandscape = raw.width > raw.height;
+    return landscape !== rawLandscape ? { width: raw.height, height: raw.width } : raw;
+  }
+
   async toDevicePoint(
     deviceId: string,
     nx: number,
@@ -447,28 +501,18 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     frameW: number,
     frameH: number,
   ): Promise<{ x: number; y: number }> {
-    const size = await this.screenSize(deviceId);
-    const frameLandscape = frameW > 0 && frameH > 0 ? frameW > frameH : size.width > size.height;
-    const sizeLandscape = size.width > size.height;
-    const effW = frameLandscape !== sizeLandscape ? size.height : size.width;
-    const effH = frameLandscape !== sizeLandscape ? size.width : size.height;
+    const size = await this.screenSize(deviceId, frameW, frameH);
     return {
-      x: Math.round(clamp(nx, 0, 1) * effW),
-      y: Math.round(clamp(ny, 0, 1) * effH),
+      x: Math.round(clamp(nx, 0, 1) * size.width),
+      y: Math.round(clamp(ny, 0, 1) * size.height),
     };
   }
 
   async toNormalized(deviceId: string, x: number, y: number): Promise<OverlayPoint> {
     const size = await this.screenSize(deviceId);
-    const frameLandscape = this.lastFrame
-      ? this.lastFrame.width > this.lastFrame.height
-      : size.width > size.height;
-    const sizeLandscape = size.width > size.height;
-    const effW = frameLandscape !== sizeLandscape ? size.height : size.width;
-    const effH = frameLandscape !== sizeLandscape ? size.width : size.height;
     return {
-      x: clamp(x / effW, 0, 1),
-      y: clamp(y / effH, 0, 1),
+      x: clamp(x / size.width, 0, 1),
+      y: clamp(y / size.height, 0, 1),
     };
   }
 
@@ -802,8 +846,41 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
 
   async setOrientation(deviceId: string, orientation: DeviceOrientation): Promise<void> {
     await this.server.rpc('device.io.orientation.set', { deviceId, orientation });
+    this.orientations.set(deviceId, orientation);
     this.screenSizes.delete(deviceId);
     this.lastSnapshots.delete(deviceId);
+    if (
+      deviceId === this.activeId &&
+      this.lastFrame &&
+      this.lastFrame.width > this.lastFrame.height !== (orientation === 'landscape')
+    ) {
+      this.lastFrame = null;
+    }
+  }
+
+  async toggleOrientation(deviceId: string): Promise<DeviceOrientation> {
+    let currentLandscape: boolean | undefined;
+    try {
+      const current = await this.getOrientation(deviceId);
+      if (current.startsWith('landscape')) {
+        currentLandscape = true;
+      } else if (current.startsWith('portrait')) {
+        currentLandscape = false;
+      }
+    } catch {
+      // Fall back to frame or screen dimensions
+    }
+    if (currentLandscape === undefined) {
+      if (deviceId === this.activeId && this.lastFrame) {
+        currentLandscape = this.lastFrame.width > this.lastFrame.height;
+      } else {
+        const size = await this.screenSize(deviceId);
+        currentLandscape = size.width > size.height;
+      }
+    }
+    const next: DeviceOrientation = currentLandscape ? 'portrait' : 'landscape';
+    await this.setOrientation(deviceId, next);
+    return next;
   }
 
   async startScreenRecording(
@@ -915,7 +992,7 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
 
       const deadline = Date.now() + 240_000;
       while (Date.now() < deadline) {
-        await this._refresh(false);
+        await this.refresh({ resolveEnvironment: false, force: true });
         const nowOnline = this.devices.find(
           (d) => d.id === idOrTarget && d.state === 'online',
         );
@@ -963,7 +1040,7 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
     preferredIds?: string[];
     start: () => Promise<{ child: ChildProcess; outputTail: () => string }>;
   }): Promise<string> {
-    await this._refresh(false);
+    await this.refresh({ resolveEnvironment: false, force: true });
     const baselineOnlineIds = new Set(
       this.devices.filter((d) => d.platform === 'android' && d.state === 'online').map((d) => d.id),
     );
@@ -1031,8 +1108,11 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
       const listDeadline = Math.min(totalDeadline, Date.now() + 15_000);
       let bootedDevice: UnifiedDevice | undefined;
       while (Date.now() < listDeadline) {
-        await this._refresh(false);
+        await this.refresh({ resolveEnvironment: false, force: true });
         bootedDevice =
+          this.devices.find(
+            (d) => d.platform === 'android' && d.state === 'online' && d.id === newSerial,
+          ) ??
           (opts.preferredIds
             ? this.devices.find(
                 (d) =>
@@ -1043,9 +1123,6 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
             : undefined) ??
           this.devices.find(
             (d) => d.platform === 'android' && d.state === 'online' && !baselineOnlineIds.has(d.id),
-          ) ??
-          this.devices.find(
-            (d) => d.platform === 'android' && d.type === 'emulator' && d.state === 'online',
           );
         if (bootedDevice) {
           break;
@@ -1126,22 +1203,35 @@ export class DeviceManager extends EventEmitter implements vscode.Disposable {
   }
 
   async shutdown(deviceId: string): Promise<void> {
+    if (this.busy) {
+      throw new Error(`Another device operation is already running: ${this.busy}`);
+    }
+    const known = this.devices.find((d) => d.id === deviceId);
+    if (known?.type === 'real') {
+      throw new Error(`Cannot shut down physical device "${deviceId}".`);
+    }
+
     this.busy = `Shutting down ${deviceId}…`;
     this.emit('changed');
 
     try {
-      await this.server.rpc('device.shutdown', { deviceId }).catch((err) => {
+      let rpcErr: unknown;
+      await this.server.rpc('device.shutdown', { deviceId }).catch((err: unknown) => {
+        rpcErr = err;
         log.warn(`device.shutdown warning for ${deviceId}: ${String(err)}`);
       });
       const proc = this.launchedProcs.get(deviceId);
       if (proc) {
         killLaunchProcess(proc);
         this.launchedProcs.delete(deviceId);
+      } else if (rpcErr !== undefined) {
+        throw rpcErr instanceof Error ? rpcErr : new Error(String(rpcErr));
       }
       this.bootedBySidemu.delete(deviceId);
+      this.orientations.delete(deviceId);
       this.screenSizes.delete(deviceId);
       this.lastSnapshots.delete(deviceId);
-      await this._refresh(false);
+      await this.refresh({ resolveEnvironment: false, force: true });
     } finally {
       this.busy = null;
       this.emit('changed');

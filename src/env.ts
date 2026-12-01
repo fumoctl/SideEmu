@@ -176,6 +176,7 @@ export async function resolveEnv(): Promise<NodeJS.ProcessEnv> {
   const root = workspaceRoot();
 
   if (useDirenv && vscode.workspace.isTrusted && root) {
+    let direnvApplied = false;
     const hasEnvrc = fs.existsSync(path.join(root, '.envrc'));
     const direnvBin = hasEnvrc ? await which('direnv', env) : null;
     if (hasEnvrc && direnvBin) {
@@ -185,6 +186,7 @@ export async function resolveEnv(): Promise<NodeJS.ProcessEnv> {
         timeoutMs: 120_000,
       });
       if (res.code === 0) {
+        direnvApplied = true;
         const raw = res.stdout.trim();
         if (raw) {
           try {
@@ -203,7 +205,8 @@ export async function resolveEnv(): Promise<NodeJS.ProcessEnv> {
       } else {
         log.warn(`direnv export json failed (code ${res.code}): ${res.stderr.trim()}`);
       }
-    } else if (fs.existsSync(path.join(root, 'flake.nix'))) {
+    }
+    if (!direnvApplied && fs.existsSync(path.join(root, 'flake.nix'))) {
       await applyNixPrintDevEnv(root, env);
     }
   }

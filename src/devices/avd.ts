@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { log } from '../log';
-import { execFileText, which } from '../proc';
+import { captureOutputTail, execFileText, which } from '../proc';
 
 export interface LocalAvd {
   id: string;
@@ -155,7 +155,7 @@ export function candidateAvdDirs(env: NodeJS.ProcessEnv): string[] {
   return existing;
 }
 
-function parseIniKV(content: string): Record<string, string> {
+export function parseIniKV(content: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -372,25 +372,13 @@ export async function spawnLocalAvd(
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  let tail = '';
-  const appendTail = (chunk: Buffer, isErr: boolean) => {
-    const text = chunk.toString('utf8');
-    tail = (tail + text).slice(-2048);
-    const trimmed = text.trim();
-    if (trimmed) {
-      if (isErr) {
-        log.warn(`[emulator:${avd.id}] ${trimmed}`);
-      } else {
-        log.info(`[emulator:${avd.id}] ${trimmed}`);
-      }
+  const outputTail = captureOutputTail(child, (line, isErr) => {
+    if (isErr) {
+      log.warn(`[emulator:${avd.id}] ${line}`);
+    } else {
+      log.info(`[emulator:${avd.id}] ${line}`);
     }
-  };
+  });
 
-  child.stdout?.on('data', (c: Buffer) => appendTail(c, false));
-  child.stderr?.on('data', (c: Buffer) => appendTail(c, true));
-
-  return {
-    child,
-    outputTail: () => tail.trim(),
-  };
+  return { child, outputTail };
 }

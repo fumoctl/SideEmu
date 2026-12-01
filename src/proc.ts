@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { ChildProcess, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -109,4 +109,23 @@ export function freePort(): Promise<number> {
       });
     });
   });
+}
+
+export function captureOutputTail(
+  child: ChildProcess,
+  onLine: (line: string, isStderr: boolean) => void,
+  maxChars = 2048,
+): () => string {
+  let tail = '';
+  const append = (chunk: Buffer, isStderr: boolean) => {
+    const text = chunk.toString('utf8');
+    tail = (tail + text).slice(-maxChars);
+    const trimmed = text.trim();
+    if (trimmed) {
+      onLine(trimmed, isStderr);
+    }
+  };
+  child.stdout?.on('data', (c: Buffer) => append(c, false));
+  child.stderr?.on('data', (c: Buffer) => append(c, true));
+  return () => tail.trim();
 }

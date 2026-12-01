@@ -6,7 +6,7 @@ Run and mirror **Android emulators, iOS simulators, and physical mobile devices*
 
 - **Zero-install `.vsix` packaging:** Bundles `mobilecli` v1.0.23 directly in `bin/` (verified by SHA-256) and bundles the extension host + `@modelcontextprotocol/sdk` + `zod` into `dist/extension.js` with `esbuild`. No `npm install -g` or `npx` downloads required at runtime.
 - **VSCodium-safe live video mirroring:** Streams MJPEG frames from `mobilecli` through an authenticated localhost bridge to `<canvas>` inside the Sidebar Webview (no H.264 / proprietary codecs required).
-- **Interactive input & platform-aware toolbar:** Normalized pointer taps, long presses, swipes, keyboard typing, special keys, two-way clipboard `Copy` / `Paste` (`Ctrl/Cmd+C`, `Ctrl/Cmd+V`, `Ctrl/Cmd+X`, `Ctrl/Cmd+A`), and hardware buttons (`Home`, `Power`, `Vol+`, `Vol-`, plus Android-only `Back` and `App Switch`).
+- **Interactive input & platform-aware toolbar:** Normalized pointer taps, long presses, swipes, keyboard typing, special keys, screen rotation (`Rotate`), two-way clipboard `Copy` / `Paste` (`Ctrl/Cmd+C`, `Ctrl/Cmd+V`, `Ctrl/Cmd+X`, `Ctrl/Cmd+A`), and hardware buttons (`Home`, `Power`, `Vol+`, `Vol-`, plus Android-only `Back` and `App Switch`).
 - **Live AI agent overlay:** Displays animated ripples/trails with an `AI` badge on the device canvas when an AI agent calls `tap` or `swipe` through the MCP server.
 - **Seamless terminal interception:** Sets `SIDEMU_ACTIVE=1` (`VSCODIUM_ANDROID_SIDEBAR=1`) in integrated terminals and prepends `shim/` to `PATH` so `emulator -avd ...` automatically runs headlessly (`-no-window`) inside the IDE and auto-focuses the sidebar when ready.
 - **Pure-TypeScript ADB tracker & macOS iOS poller:** Watches `127.0.0.1:5037` (`host:track-devices`) without `adb` version mismatches, and polls `mobilecli devices` for iOS Simulators/devices on macOS.
@@ -27,8 +27,6 @@ Run and mirror **Android emulators, iOS simulators, and physical mobile devices*
 | `Sidemu: Copy from Device Clipboard` | Copy the active device's clipboard text to your host clipboard |
 | `Sidemu: Paste to Device` | Copy your host clipboard to the active device and paste into the focused field |
 | `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or URL to copy to the active device and paste into the focused field |
-| `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or URL to copy to the device clipboard and paste into the focused field |
-| `Sidemu: Send / Paste Text to Device…` | Prompt for custom text or a URL to copy and paste into the active device |
 | `Sidemu: Copy MCP Server Config` | Copy an HTTP MCP client config snippet (VS Code, Antigravity, or generic) |
 | `Sidemu: Show Logs` | Open the Sidemu output channel |
 
@@ -267,6 +265,39 @@ Sidemu never caches `PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or `ANDROID_AVD_
 }
 ```
 
+### Option C: ADB-Only Flake (Physical Devices or Host AVDs)
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs {
+        inherit system;
+        config = {
+          allowUnfree = true;
+          android_sdk.accept_license = true;
+        };
+      };
+      platformTools = (pkgs.androidenv.composeAndroidPackages {
+        platformVersions = [ ];
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeNDK = false;
+      }).platform-tools;
+    in
+    {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [ platformTools ];
+        ANDROID_HOME = "${platformTools}/libexec/android-sdk";
+        ANDROID_SDK_ROOT = "${platformTools}/libexec/android-sdk";
+      };
+    };
+}
+```
+
 > AI agents connected to Sidemu's MCP server can also fetch these templates anytime via `get_nix_flake_guide`, resource `sidemu://docs/nix-flake`, or prompt `setup_nix_flake`.
 
 ## Terminal Shim, Traditional SDK & iOS Behavior
@@ -281,7 +312,7 @@ Sidemu never caches `PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or `ANDROID_AVD_
 direnv allow
 npm install
 npm run build           # Fetches host mobilecli v1.0.23 and builds dist/
-npm run package:host    # Builds dist-vsix/sidemu-<host>-0.1.0.vsix
+npm run package:host    # Builds dist-vsix/sidemu-<host>-0.1.5.vsix
 npm run package:all     # Builds all 6 platform .vsix targets
 ```
 

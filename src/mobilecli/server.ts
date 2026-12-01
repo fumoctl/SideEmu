@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
+import { isNixOsUnpatchedBinary } from '../devices/avd';
 import { envFingerprint, resolveEnv } from '../env';
 import { log } from '../log';
 import { execFileText, freePort } from '../proc';
@@ -64,11 +65,52 @@ export class MobileCliServer implements vscode.Disposable {
       MOBILEMCP_DISABLE_TELEMETRY: '1',
       SIDEMU_ACTIVE: '1',
     };
+    if (process.platform === 'linux') {
+      const sdk = env.ANDROID_HOME || env.ANDROID_SDK_ROOT;
+      const adbBin = sdk ? path.join(sdk, 'platform-tools', 'adb') : '';
+      if (adbBin && fs.existsSync(adbBin) && isNixOsUnpatchedBinary(adbBin)) {
+        env.SIDEMU_REAL_ADB = adbBin;
+        delete env.ANDROID_HOME;
+        delete env.ANDROID_SDK_ROOT;
+      }
+    }
     if (process.platform !== 'win32') {
       const existingPath = env.PATH ?? '';
       env.PATH = existingPath ? `${this.shimDir}${path.delimiter}${existingPath}` : this.shimDir;
     }
     return env;
+  }
+
+  private cleanupStaleHomes(): void {
+    const baseDir = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    const prefix = process.platform === 'win32' ? 'sidemu-' : `sidemu-${uid}-`;
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(baseDir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith(prefix)) {
+        continue;
+      }
+      const pid = Number.parseInt(entry.slice(prefix.length), 10);
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+        continue;
+      }
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+          try {
+            fs.rmSync(path.join(baseDir, entry), { recursive: true, force: true });
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      }
+    }
   }
 
   async ensure(env: NodeJS.ProcessEnv): Promise<void> {
@@ -102,6 +144,9 @@ export class MobileCliServer implements vscode.Disposable {
 
     const bin = resolveMobilecliPath(this.ctx);
     ensureExecutable(bin);
+    ensureExecutable(path.join(this.shimDir, 'adb'));
+    ensureExecutable(path.join(this.shimDir, 'emulator'));
+    this.cleanupStaleHomes();
     fs.mkdirSync(this.mobilecliHome, { recursive: true, mode: 0o700 });
 
     const port = await freePort();
@@ -259,7 +304,7 @@ export class MobileCliServer implements vscode.Disposable {
             id: ++this.nextId,
             method: 'server.shutdown',
           }),
-          signal: AbortSignal.timeout(1500),
+          signal: AbortSignal.timeout(800),
         });
       } catch {
         // Best effort shutdown RPC
@@ -274,8 +319,8 @@ export class MobileCliServer implements vscode.Disposable {
           } catch {
             // Ignore
           }
-          setTimeout(resolve, 400);
-        }, 1000);
+          setTimeout(resolve, 200);
+        }, 600);
         child.once('exit', () => {
           clearTimeout(timer);
           resolve();
@@ -287,7 +332,7 @@ export class MobileCliServer implements vscode.Disposable {
       try {
         const bin = this.lastBin ?? resolveMobilecliPath(this.ctx);
         const env = this.childEnv(this.lastEnv ?? process.env);
-        await execFileText(bin, ['daemon', 'stop'], { env, timeoutMs: 5000 });
+        await execFileText(bin, ['daemon', 'stop'], { env, timeoutMs: 1500 });
       } catch {
         // Best effort daemon stop
       }

@@ -5,6 +5,20 @@ import { log } from '../log';
 import { ExtToWebview, WebviewToExt } from '../shared/protocol';
 import { StreamBridge } from '../stream/bridge';
 
+const SERIALIZED_INPUT_TYPES = new Set<WebviewToExt['type']>([
+  'tap',
+  'longpress',
+  'swipe',
+  'text',
+  'key',
+  'button',
+  'rotate',
+  'copyFromDevice',
+  'cutFromDevice',
+  'pasteFromHost',
+  'selectAll',
+]);
+
 export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = 'sidemu.screenView';
 
@@ -13,6 +27,7 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
   private queue: ExtToWebview[] = [];
   private attachedId: string | null = null;
   private mcpUrl: string | null = null;
+  private inputChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly ctx: vscode.ExtensionContext,
@@ -46,14 +61,20 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
 
     webview.html = this.buildHtml(webview, bridgePort);
 
-    webview.onDidReceiveMessage((msg: WebviewToExt) => {
-      void this.handleMessage(msg);
+    const msgSub = webview.onDidReceiveMessage((msg: WebviewToExt) => {
+      if (SERIALIZED_INPUT_TYPES.has(msg.type)) {
+        this.inputChain = this.inputChain.then(() => this.handleMessage(msg));
+      } else {
+        void this.handleMessage(msg);
+      }
     });
 
     webviewView.onDidDispose(() => {
+      msgSub.dispose();
       if (this.view === webviewView) {
         this.view = undefined;
         this.ready = false;
+        this.attachedId = null;
       }
     });
   }
@@ -119,6 +140,9 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
     if (!dev) {
       return;
     }
+    if (this.attachedId === dev.id && this.ready) {
+      return;
+    }
     this.attachedId = dev.id;
     this.post({
       type: 'attach',
@@ -128,7 +152,10 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
     });
   }
 
-  detach(reason: string): void {
+  detach(reason: string, targetId?: string): void {
+    if (targetId && this.attachedId && this.attachedId !== targetId) {
+      return;
+    }
     this.attachedId = null;
     this.post({ type: 'detach', reason });
   }
@@ -184,7 +211,7 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
           return;
         }
         case 'shutdown': {
-          this.detach('Shutting down device…');
+          this.detach('Shutting down device…', msg.id);
           await this.dm.shutdown(msg.id);
           return;
         }
@@ -228,6 +255,12 @@ export class SidemuViewProvider implements vscode.WebviewViewProvider, vscode.Di
         case 'button': {
           const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
           await this.dm.pressButton(id, msg.button);
+          return;
+        }
+        case 'rotate': {
+          const id = this.dm.resolveTargetDeviceId(this.attachedId ?? undefined);
+          const next = await this.dm.toggleOrientation(id);
+          this.status('info', `Rotated to ${next}`);
           return;
         }
         case 'screenshot': {

@@ -49,7 +49,8 @@
           let
             android = androidFor { inherit pkgs platformVersion systemImageType abiVersion; };
             sdk = android.androidsdk;
-            ldLibPath = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libGL ];
+            ldLibPath = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+              (pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libGL ]);
           in
           (pkgs.writeShellApplication {
             name = "sidemu-emulator";
@@ -68,7 +69,9 @@
                 echo "hw.keyboard=yes" >> "$ANDROID_AVD_HOME/${name}.avd/config.ini"
               fi
 
-              export LD_LIBRARY_PATH="${ldLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                export LD_LIBRARY_PATH="${ldLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              ''}
 
               # Ensure an adb server (same version as this SDK) is running so the emulator registers
               # on 127.0.0.1:5037 and Sidemu / mobilecli can discover it.

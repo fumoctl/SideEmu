@@ -102,6 +102,7 @@ export type WebviewToExt =
   | { type: 'text'; text: string }
   | { type: 'key'; key: SpecialKey }
   | { type: 'button'; button: HardwareButton }
+  | { type: 'rotate' }
   | { type: 'frameSize'; width: number; height: number }
   | { type: 'screenshot' }
   | { type: 'copyFromDevice'; triggerCopyKey?: boolean }

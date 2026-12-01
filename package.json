@@ -173,10 +173,10 @@
   "scripts": {
     "fetch:mobilecli": "node scripts/fetch-mobilecli.mjs",
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p src/webview",
+    "test": "node scripts/run-tests.mjs",
     "bundle": "node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "build": "node scripts/fetch-mobilecli.mjs && node esbuild.config.mjs --production",
-    "vscode:prepublish": "npm run typecheck && node esbuild.config.mjs --production",
     "package:host": "node scripts/package.mjs host",
     "package:linux-x64": "node scripts/package.mjs linux-x64",
     "package:linux-arm64": "node scripts/package.mjs linux-arm64",

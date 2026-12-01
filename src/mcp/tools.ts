@@ -2,10 +2,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as vscode from 'vscode';
 import { z } from 'zod';
 import { DeviceManager } from '../devices/deviceManager';
-import { NIX_FLAKE_GUIDE_MD, NIX_FLAKE_GUIDE_URI } from '../docs/nixFlakeGuide';
+import { getNixFlakeGuide, NIX_FLAKE_GUIDE_URI } from '../docs/nixFlakeGuide';
 
 export interface McpUiBridge {
   focus(): Promise<void>;
+  attach(deviceId: string): void;
+  detach(reason: string, targetId?: string): void;
 }
 
 type ToolContentBlock =
@@ -32,6 +34,18 @@ function errorResult(err: unknown) {
     content: [{ type: 'text' as const, text: message }],
     isError: true,
   };
+}
+
+function assertIntRange(
+  value: number | undefined,
+  min: number,
+  max: number,
+  field: string,
+  action: string,
+): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < min || value > max)) {
+    throw new Error(`"${field}" for ${action} must be an integer between ${min} and ${max}.`);
+  }
 }
 
 async function resolveTargetPoint(
@@ -150,7 +164,7 @@ async function resolveSwipeCoords(
   }
 }
 
-const BATCH_STEP_SCHEMA = z.object({
+export const BATCH_STEP_SCHEMA = z.object({
   action: z
     .enum([
       'tap',
@@ -182,7 +196,9 @@ const BATCH_STEP_SCHEMA = z.object({
   text: z
     .string()
     .optional()
-    .describe('Text to type (for type_text) or element label/text to match (for tap / double_tap / long_press / swipe).'),
+    .describe(
+      'Text value (type_text / fill_text / set_clipboard) or element label/text to match (tap / double_tap / long_press / swipe).',
+    ),
   full: z.boolean().optional().describe('Include system UI / keyboard in UI queries.'),
   x1: z.number().optional().describe('Start X coordinate (swipe / drag).'),
   y1: z.number().optional().describe('Start Y coordinate (swipe / drag).'),
@@ -199,7 +215,7 @@ const BATCH_STEP_SCHEMA = z.object({
     .min(0)
     .max(30000)
     .optional()
-    .describe('Duration in ms (long_press, swipe, drag, or wait).'),
+    .describe('Duration in ms (long_press: 100-10000, swipe: 50-5000, drag: 50-10000, wait: 0-30000).'),
   holdMs: z
     .number()
     .int()
@@ -256,7 +272,265 @@ const BATCH_STEP_SCHEMA = z.object({
     .describe('JPEG quality for get_screenshot (default 70).'),
 });
 
+export type BatchStep = z.infer<typeof BATCH_STEP_SCHEMA>;
+
+export interface StepOutcome {
+  log: string;
+  standalone: string;
+  extraBlock?: ToolContentBlock;
+  standaloneBlocks?: ToolContentBlock[];
+}
+
+export async function executeStep(
+  dm: DeviceManager,
+  id: string,
+  step: BatchStep,
+  stepNumber = 1,
+): Promise<StepOutcome> {
+  switch (step.action) {
+    case 'tap': {
+      const pt = await resolveTargetPoint(dm, id, step);
+      await dm.tap(id, pt.x, pt.y, 'agent');
+      return { log: `Tapped ${pt.desc}`, standalone: `Tapped ${pt.desc} on ${id}.` };
+    }
+    case 'double_tap': {
+      assertIntRange(step.intervalMs, 10, 400, 'intervalMs', 'double_tap');
+      const pt = await resolveTargetPoint(dm, id, step);
+      await dm.doubleTap(id, pt.x, pt.y, step.intervalMs ?? 60, 'agent');
+      return { log: `Double-tapped ${pt.desc}`, standalone: `Double-tapped ${pt.desc} on ${id}.` };
+    }
+    case 'long_press': {
+      assertIntRange(step.durationMs, 100, 10_000, 'durationMs', 'long_press');
+      const dur = step.durationMs ?? 600;
+      const pt = await resolveTargetPoint(dm, id, step);
+      await dm.longpress(id, pt.x, pt.y, dur, 'agent');
+      return {
+        log: `Long-pressed ${pt.desc} (${dur}ms)`,
+        standalone: `Long-pressed ${pt.desc} for ${dur}ms on ${id}.`,
+      };
+    }
+    case 'swipe': {
+      assertIntRange(step.durationMs, 50, 5000, 'durationMs', 'swipe');
+      const c = await resolveSwipeCoords(dm, id, step);
+      await dm.swipe(id, c.x1, c.y1, c.x2, c.y2, step.durationMs, 'agent');
+      const desc = `Swiped (${c.x1}, ${c.y1}) -> (${c.x2}, ${c.y2})`;
+      return { log: desc, standalone: `${desc} on ${id}.` };
+    }
+    case 'drag': {
+      assertIntRange(step.holdMs, 0, 10_000, 'holdMs', 'drag');
+      assertIntRange(step.durationMs, 50, 10_000, 'durationMs', 'drag');
+      const start = await resolveTargetPoint(
+        dm,
+        id,
+        { x: step.x1, y: step.y1, ref: step.fromRef, text: step.fromText, full: step.full },
+        'drag start',
+      );
+      const end = await resolveTargetPoint(
+        dm,
+        id,
+        { x: step.x2, y: step.y2, ref: step.toRef, text: step.toText, full: step.full },
+        'drag end',
+      );
+      await dm.drag(
+        id,
+        start.x,
+        start.y,
+        end.x,
+        end.y,
+        { holdMs: step.holdMs ?? 500, durationMs: step.durationMs ?? 500 },
+        'agent',
+      );
+      return {
+        log: `Dragged ${start.desc} -> ${end.desc}`,
+        standalone: `Dragged ${start.desc} -> ${end.desc} on ${id}.`,
+      };
+    }
+    case 'type_text': {
+      if (step.text === undefined) {
+        throw new Error('"text" is required for type_text.');
+      }
+      await dm.typeText(id, step.text);
+      if (step.submit) {
+        await dm.pressButton(id, 'ENTER');
+      }
+      return {
+        log: `Typed ${step.text.length} character(s)${step.submit ? ' + ENTER' : ''}`,
+        standalone: `Typed ${step.text.length} character(s)${step.submit ? ' and pressed ENTER' : ''} on ${id}.`,
+      };
+    }
+    case 'fill_text': {
+      if (step.text === undefined) {
+        throw new Error('"text" is required for fill_text.');
+      }
+      await dm.fillText(id, step.text);
+      return {
+        log: `Filled focused field (${step.text.length} character(s))`,
+        standalone: step.text
+          ? `Filled focused field with ${step.text.length} character(s) on ${id}.`
+          : `Cleared focused field on ${id}.`,
+      };
+    }
+    case 'get_clipboard': {
+      const clip = await dm.copyFromDevice(id, Boolean(step.copySelection));
+      if (step.syncToHost) {
+        await vscode.env.clipboard.writeText(clip);
+      }
+      const standaloneText = clip
+        ? `Device clipboard (${clip.length} chars)${step.syncToHost ? ' [synced to host]' : ''}:\n${clip}`
+        : `Device clipboard on ${id} is empty.`;
+      return {
+        log: `Read clipboard (${clip.length} character(s))`,
+        standalone: standaloneText,
+        extraBlock: {
+          type: 'text',
+          text: `=== Step ${stepNumber} Clipboard ===\n${clip || '(empty)'}`,
+        },
+      };
+    }
+    case 'set_clipboard': {
+      if ((step.text !== undefined) === Boolean(step.fromHost)) {
+        throw new Error('Provide either "text" or "fromHost: true" (not both).');
+      }
+      const val = step.fromHost ? await vscode.env.clipboard.readText() : step.text!;
+      if (step.paste) {
+        await dm.pasteText(id, val);
+      } else {
+        await dm.setClipboard(id, val);
+      }
+      if (step.submit) {
+        await dm.pressButton(id, 'ENTER');
+      }
+      return {
+        log: `${step.paste ? 'Pasted' : 'Set clipboard'} (${val.length} character(s))${step.submit ? ' + ENTER' : ''}`,
+        standalone: `${step.paste ? 'Copied and pasted' : 'Copied to device clipboard'} (${val.length} chars)${step.submit ? ' and pressed ENTER' : ''} on ${id}.`,
+      };
+    }
+    case 'press_key': {
+      if (!step.key) {
+        throw new Error('"key" is required for press_key.');
+      }
+      await dm.pressButton(id, step.key);
+      return { log: `Pressed ${step.key}`, standalone: `Pressed ${step.key} on ${id}.` };
+    }
+    case 'open_url': {
+      if (!step.url) {
+        throw new Error('"url" is required for open_url.');
+      }
+      await dm.openUrl(id, step.url);
+      return { log: `Opened "${step.url}"`, standalone: `Opened "${step.url}" on ${id}.` };
+    }
+    case 'launch_app': {
+      if (!step.bundleId) {
+        throw new Error('"bundleId" is required for launch_app.');
+      }
+      await dm.launchApp(id, {
+        bundleId: step.bundleId,
+        activity: step.activity,
+        locales: step.locales,
+      });
+      return {
+        log: `Launched "${step.bundleId}"`,
+        standalone: `Launched "${step.bundleId}" on ${id}.`,
+      };
+    }
+    case 'terminate_app': {
+      if (!step.bundleId) {
+        throw new Error('"bundleId" is required for terminate_app.');
+      }
+      await dm.terminateApp(id, step.bundleId);
+      return {
+        log: `Terminated "${step.bundleId}"`,
+        standalone: `Terminated "${step.bundleId}" on ${id}.`,
+      };
+    }
+    case 'clear_app_data': {
+      if (!step.bundleId) {
+        throw new Error('"bundleId" is required for clear_app_data.');
+      }
+      await dm.clearAppData(id, step.bundleId);
+      return {
+        log: `Cleared app data for "${step.bundleId}"`,
+        standalone: `Cleared app data for "${step.bundleId}" on ${id}.`,
+      };
+    }
+    case 'set_orientation': {
+      if (!step.orientation) {
+        throw new Error('"orientation" is required for set_orientation.');
+      }
+      await dm.setOrientation(id, step.orientation);
+      return {
+        log: `Set orientation to ${step.orientation}`,
+        standalone: `Set orientation of ${id} to ${step.orientation}.`,
+      };
+    }
+    case 'wait': {
+      assertIntRange(step.durationMs, 0, 30_000, 'durationMs', 'wait');
+      const ms = step.durationMs ?? 500;
+      if (ms > 0) {
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      return { log: `Waited ${ms}ms`, standalone: `Waited ${ms}ms.` };
+    }
+    case 'get_ui_elements': {
+      const [size, tree] = await Promise.all([
+        dm.screenSize(id),
+        dm.uiText(id, Boolean(step.full)),
+      ]);
+      const body = tree || '(empty UI tree)';
+      return {
+        log: `Captured UI snapshot (${size.width}x${size.height})`,
+        standalone: `Screen coordinate space: ${size.width}x${size.height}\n\n${body}`,
+        extraBlock: {
+          type: 'text',
+          text: `=== Step ${stepNumber} UI Elements (${size.width}x${size.height}) ===\n${body}`,
+        },
+      };
+    }
+    case 'get_screenshot': {
+      assertIntRange(step.maxSize, 64, 2048, 'maxSize', 'get_screenshot');
+      assertIntRange(step.quality, 1, 100, 'quality', 'get_screenshot');
+      const [size, shot] = await Promise.all([
+        dm.screenSize(id),
+        dm.screenshot(id, {
+          format: 'jpeg',
+          maxSize: step.maxSize ?? 1024,
+          quality: step.quality ?? 70,
+        }),
+      ]);
+      const imgBlock: ToolContentBlock = {
+        type: 'image',
+        data: shot.base64,
+        mimeType: 'image/jpeg',
+      };
+      return {
+        log: `Captured screenshot (${size.width}x${size.height})`,
+        standalone: '',
+        extraBlock: imgBlock,
+        standaloneBlocks: [
+          imgBlock,
+          {
+            type: 'text',
+            text: `Screen coordinate space: ${size.width}x${size.height} (use these units for tap/swipe). Image is downscaled.`,
+          },
+        ],
+      };
+    }
+  }
+}
+
 export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBridge): void {
+  const runSingle = async (deviceId: string | undefined, step: BatchStep) => {
+    try {
+      const id = dm.resolveTargetDeviceId(deviceId);
+      const res = await executeStep(dm, id, step);
+      return {
+        content: res.standaloneBlocks ?? [{ type: 'text' as const, text: res.standalone }],
+      };
+    } catch (err) {
+      return errorResult(err);
+    }
+  };
+
   server.registerTool(
     'list_devices',
     {
@@ -311,15 +585,15 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         let targetId = deviceId?.trim();
 
         if (!targetId) {
+          const bootable = [
+            ...dm.launchTargets.map((t) => t.id),
+            ...dm.devices.filter((d) => d.state === 'offline' && d.type !== 'real').map((d) => d.id),
+          ];
           if (dm.launchTargets.length === 1) {
             targetId = dm.launchTargets[0]!.id;
+          } else if (bootable.length === 1) {
+            targetId = bootable[0]!;
           } else {
-            const bootable = [
-              ...dm.launchTargets.map((t) => t.id),
-              ...dm.devices
-                .filter((d) => d.state === 'offline' && d.type !== 'real')
-                .map((d) => d.id),
-            ];
             throw new Error(
               bootable.length > 0
                 ? `Specify deviceId to boot. Available targets: ${bootable.join(', ')}`
@@ -329,6 +603,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         }
 
         const bootedId = await dm.boot(targetId, () => ui.focus());
+        ui.attach(bootedId);
         return {
           content: [
             {
@@ -355,6 +630,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
     async ({ deviceId }) => {
       try {
         const id = dm.resolveTargetDeviceId(deviceId);
+        ui.detach('Shutting down device…', id);
         await dm.shutdown(id);
         return {
           content: [{ type: 'text', text: `Shut down ${id}.` }],
@@ -369,8 +645,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
     'install_app',
     {
       title: 'Install App',
-      description:
-        'Install an Android APK or iOS .app / .ipa onto the active or specified device.',
+      description: 'Install an Android APK or iOS .app / .ipa onto the active or specified device.',
       inputSchema: {
         deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
         path: z
@@ -458,43 +733,21 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Optional preferred locale codes when launching.'),
       },
     },
-    async ({ deviceId, bundleId, activity, locales }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.launchApp(id, { bundleId, activity, locales });
-        return {
-          content: [{ type: 'text', text: `Launched "${bundleId}" on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, bundleId, activity, locales }) =>
+      runSingle(deviceId, { action: 'launch_app', bundleId, activity, locales }),
   );
 
   server.registerTool(
     'terminate_app',
     {
       title: 'Terminate App',
-      description:
-        'Force-stop / terminate a running app by Android package name or iOS bundle ID.',
+      description: 'Force-stop / terminate a running app by Android package name or iOS bundle ID.',
       inputSchema: {
         deviceId: z.string().optional().describe('Target device ID; defaults to active device.'),
-        bundleId: z
-          .string()
-          .describe('Android package name or iOS bundle ID to terminate.'),
+        bundleId: z.string().describe('Android package name or iOS bundle ID to terminate.'),
       },
     },
-    async ({ deviceId, bundleId }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.terminateApp(id, bundleId);
-        return {
-          content: [{ type: 'text', text: `Terminated "${bundleId}" on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, bundleId }) => runSingle(deviceId, { action: 'terminate_app', bundleId }),
   );
 
   server.registerTool(
@@ -510,17 +763,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Android package name or iOS bundle ID whose data should be cleared.'),
       },
     },
-    async ({ deviceId, bundleId }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.clearAppData(id, bundleId);
-        return {
-          content: [{ type: 'text', text: `Cleared app data for "${bundleId}" on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, bundleId }) => runSingle(deviceId, { action: 'clear_app_data', bundleId }),
   );
 
   server.registerTool(
@@ -548,30 +791,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ deviceId, maxSize, quality }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const [size, shot] = await Promise.all([
-          dm.screenSize(id),
-          dm.screenshot(id, { format: 'jpeg', maxSize, quality }),
-        ]);
-        return {
-          content: [
-            {
-              type: 'image',
-              data: shot.base64,
-              mimeType: 'image/jpeg',
-            },
-            {
-              type: 'text',
-              text: `Screen coordinate space: ${size.width}x${size.height} (use these units for tap/swipe). Image is downscaled.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, maxSize, quality }) =>
+      runSingle(deviceId, { action: 'get_screenshot', maxSize, quality }),
   );
 
   server.registerTool(
@@ -589,25 +810,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ deviceId, full }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const [size, text] = await Promise.all([
-          dm.screenSize(id),
-          dm.uiText(id, Boolean(full)),
-        ]);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Screen coordinate space: ${size.width}x${size.height}\n\n${text || '(empty UI tree)'}`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, full }) => runSingle(deviceId, { action: 'get_ui_elements', full }),
   );
 
   server.registerTool(
@@ -634,18 +837,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Include keyboard and system UI when resolving text or uncached refs.'),
       },
     },
-    async ({ deviceId, x, y, ref, text, full }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const pt = await resolveTargetPoint(dm, id, { x, y, ref, text, full });
-        await dm.tap(id, pt.x, pt.y, 'agent');
-        return {
-          content: [{ type: 'text', text: `Tapped ${pt.desc} on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, x, y, ref, text, full }) =>
+      runSingle(deviceId, { action: 'tap', x, y, ref, text, full }),
   );
 
   server.registerTool(
@@ -679,18 +872,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Include keyboard and system UI when resolving text or uncached refs.'),
       },
     },
-    async ({ deviceId, x, y, ref, text, intervalMs, full }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const pt = await resolveTargetPoint(dm, id, { x, y, ref, text, full });
-        await dm.doubleTap(id, pt.x, pt.y, intervalMs, 'agent');
-        return {
-          content: [{ type: 'text', text: `Double-tapped ${pt.desc} on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, x, y, ref, text, intervalMs, full }) =>
+      runSingle(deviceId, { action: 'double_tap', x, y, ref, text, intervalMs, full }),
   );
 
   server.registerTool(
@@ -724,23 +907,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Include keyboard and system UI when resolving text or uncached refs.'),
       },
     },
-    async ({ deviceId, x, y, ref, text, durationMs, full }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const pt = await resolveTargetPoint(dm, id, { x, y, ref, text, full });
-        await dm.longpress(id, pt.x, pt.y, durationMs, 'agent');
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Long-pressed ${pt.desc} for ${durationMs}ms on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, x, y, ref, text, durationMs, full }) =>
+      runSingle(deviceId, { action: 'long_press', x, y, ref, text, durationMs, full }),
   );
 
   server.registerTool(
@@ -779,32 +947,19 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Include keyboard and system UI when resolving container ref/text.'),
       },
     },
-    async ({ deviceId, x1, y1, x2, y2, direction, ref, text, durationMs, full }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const coords = await resolveSwipeCoords(dm, id, {
-          x1,
-          y1,
-          x2,
-          y2,
-          direction,
-          ref,
-          text,
-          full,
-        });
-        await dm.swipe(id, coords.x1, coords.y1, coords.x2, coords.y2, durationMs, 'agent');
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Swiped (${coords.x1}, ${coords.y1}) -> (${coords.x2}, ${coords.y2}) on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, x1, y1, x2, y2, direction, ref, text, durationMs, full }) =>
+      runSingle(deviceId, {
+        action: 'swipe',
+        x1,
+        y1,
+        x2,
+        y2,
+        direction,
+        ref,
+        text,
+        durationMs,
+        full,
+      }),
   );
 
   server.registerTool(
@@ -843,7 +998,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Include keyboard and system UI when resolving text or uncached refs.'),
       },
     },
-    async ({
+    ({
       deviceId,
       x1,
       y1,
@@ -856,34 +1011,21 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
       holdMs,
       durationMs,
       full,
-    }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const start = await resolveTargetPoint(
-          dm,
-          id,
-          { x: x1, y: y1, ref: fromRef, text: fromText, full },
-          'drag start',
-        );
-        const end = await resolveTargetPoint(
-          dm,
-          id,
-          { x: x2, y: y2, ref: toRef, text: toText, full },
-          'drag end',
-        );
-        await dm.drag(id, start.x, start.y, end.x, end.y, { holdMs, durationMs }, 'agent');
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Dragged ${start.desc} -> ${end.desc} on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    }) =>
+      runSingle(deviceId, {
+        action: 'drag',
+        x1,
+        y1,
+        fromRef,
+        fromText,
+        x2,
+        y2,
+        toRef,
+        toText,
+        holdMs,
+        durationMs,
+        full,
+      }),
   );
 
   server.registerTool(
@@ -897,25 +1039,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         submit: z.boolean().optional().describe('Press ENTER after typing.'),
       },
     },
-    async ({ deviceId, text, submit }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.typeText(id, text);
-        if (submit) {
-          await dm.pressButton(id, 'ENTER');
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Typed ${text.length} character(s)${submit ? ' and pressed ENTER' : ''} on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, text, submit }) => runSingle(deviceId, { action: 'type_text', text, submit }),
   );
 
   server.registerTool(
@@ -929,24 +1053,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         text: z.string().describe('Replacement text for the focused field ("" clears the field).'),
       },
     },
-    async ({ deviceId, text }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.fillText(id, text);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: text
-                ? `Filled focused field with ${text.length} character(s) on ${id}.`
-                : `Cleared focused field on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, text }) => runSingle(deviceId, { action: 'fill_text', text }),
   );
 
   server.registerTool(
@@ -967,27 +1074,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Also write the device clipboard text to the host IDE/OS clipboard.'),
       },
     },
-    async ({ deviceId, copySelection, syncToHost }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const text = await dm.copyFromDevice(id, Boolean(copySelection));
-        if (syncToHost) {
-          await vscode.env.clipboard.writeText(text);
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: text
-                ? `Device clipboard (${text.length} chars)${syncToHost ? ' [synced to host]' : ''}:\n${text}`
-                : `Device clipboard on ${id} is empty.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, copySelection, syncToHost }) =>
+      runSingle(deviceId, { action: 'get_clipboard', copySelection, syncToHost }),
   );
 
   server.registerTool(
@@ -1018,33 +1106,8 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           .describe('Press ENTER after pasting.'),
       },
     },
-    async ({ deviceId, text, fromHost, paste, submit }) => {
-      try {
-        if ((text !== undefined) === Boolean(fromHost)) {
-          throw new Error('Provide either "text" or "fromHost: true" (not both).');
-        }
-        const id = dm.resolveTargetDeviceId(deviceId);
-        const value = fromHost ? await vscode.env.clipboard.readText() : text!;
-        if (paste) {
-          await dm.pasteText(id, value);
-        } else {
-          await dm.setClipboard(id, value);
-        }
-        if (submit) {
-          await dm.pressButton(id, 'ENTER');
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${paste ? 'Copied and pasted' : 'Copied to device clipboard'} (${value.length} chars)${submit ? ' and pressed ENTER' : ''} on ${id}.`,
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, text, fromHost, paste, submit }) =>
+      runSingle(deviceId, { action: 'set_clipboard', text, fromHost, paste, submit }),
   );
 
   server.registerTool(
@@ -1058,17 +1121,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         key: PRESS_KEY_ENUM,
       },
     },
-    async ({ deviceId, key }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.pressButton(id, key);
-        return {
-          content: [{ type: 'text', text: `Pressed ${key} on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, key }) => runSingle(deviceId, { action: 'press_key', key }),
   );
 
   server.registerTool(
@@ -1104,17 +1157,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         orientation: ORIENTATION_ENUM.describe('Target orientation ("portrait" or "landscape").'),
       },
     },
-    async ({ deviceId, orientation }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.setOrientation(id, orientation);
-        return {
-          content: [{ type: 'text', text: `Set orientation of ${id} to ${orientation}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, orientation }) => runSingle(deviceId, { action: 'set_orientation', orientation }),
   );
 
   server.registerTool(
@@ -1237,240 +1280,10 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           const step = steps[i]!;
           const prefix = `${i + 1}. [${step.action}]`;
           try {
-            switch (step.action) {
-              case 'tap': {
-                const pt = await resolveTargetPoint(dm, id, {
-                  x: step.x,
-                  y: step.y,
-                  ref: step.ref,
-                  text: step.text,
-                  full: step.full,
-                });
-                await dm.tap(id, pt.x, pt.y, 'agent');
-                logLines.push(`${prefix} Tapped ${pt.desc}`);
-                break;
-              }
-              case 'double_tap': {
-                const pt = await resolveTargetPoint(dm, id, {
-                  x: step.x,
-                  y: step.y,
-                  ref: step.ref,
-                  text: step.text,
-                  full: step.full,
-                });
-                await dm.doubleTap(id, pt.x, pt.y, step.intervalMs ?? 60, 'agent');
-                logLines.push(`${prefix} Double-tapped ${pt.desc}`);
-                break;
-              }
-              case 'long_press': {
-                const pt = await resolveTargetPoint(dm, id, {
-                  x: step.x,
-                  y: step.y,
-                  ref: step.ref,
-                  text: step.text,
-                  full: step.full,
-                });
-                const dur = step.durationMs ?? 600;
-                await dm.longpress(id, pt.x, pt.y, dur, 'agent');
-                logLines.push(`${prefix} Long-pressed ${pt.desc} (${dur}ms)`);
-                break;
-              }
-              case 'swipe': {
-                const coords = await resolveSwipeCoords(dm, id, {
-                  x1: step.x1,
-                  y1: step.y1,
-                  x2: step.x2,
-                  y2: step.y2,
-                  direction: step.direction,
-                  ref: step.ref,
-                  text: step.text,
-                  full: step.full,
-                });
-                await dm.swipe(
-                  id,
-                  coords.x1,
-                  coords.y1,
-                  coords.x2,
-                  coords.y2,
-                  step.durationMs,
-                  'agent',
-                );
-                logLines.push(
-                  `${prefix} Swiped (${coords.x1}, ${coords.y1}) -> (${coords.x2}, ${coords.y2})`,
-                );
-                break;
-              }
-              case 'drag': {
-                const start = await resolveTargetPoint(
-                  dm,
-                  id,
-                  {
-                    x: step.x1,
-                    y: step.y1,
-                    ref: step.fromRef,
-                    text: step.fromText,
-                    full: step.full,
-                  },
-                  'drag start',
-                );
-                const end = await resolveTargetPoint(
-                  dm,
-                  id,
-                  { x: step.x2, y: step.y2, ref: step.toRef, text: step.toText, full: step.full },
-                  'drag end',
-                );
-                await dm.drag(
-                  id,
-                  start.x,
-                  start.y,
-                  end.x,
-                  end.y,
-                  { holdMs: step.holdMs, durationMs: step.durationMs },
-                  'agent',
-                );
-                logLines.push(`${prefix} Dragged ${start.desc} -> ${end.desc}`);
-                break;
-              }
-              case 'type_text': {
-                if (step.text === undefined) {
-                  throw new Error('"text" is required for type_text.');
-                }
-                await dm.typeText(id, step.text);
-                if (step.submit) {
-                  await dm.pressButton(id, 'ENTER');
-                }
-                logLines.push(
-                  `${prefix} Typed ${step.text.length} character(s)${step.submit ? ' + ENTER' : ''}`,
-                );
-                break;
-              }
-              case 'fill_text': {
-                if (step.text === undefined) {
-                  throw new Error('"text" is required for fill_text.');
-                }
-                await dm.fillText(id, step.text);
-                logLines.push(`${prefix} Filled focused field (${step.text.length} character(s))`);
-                break;
-              }
-              case 'get_clipboard': {
-                const clip = await dm.copyFromDevice(id, Boolean(step.copySelection));
-                if (step.syncToHost) {
-                  await vscode.env.clipboard.writeText(clip);
-                }
-                logLines.push(`${prefix} Read clipboard (${clip.length} character(s))`);
-                extraBlocks.push({
-                  type: 'text',
-                  text: `=== Step ${i + 1} Clipboard ===\n${clip || '(empty)'}`,
-                });
-                break;
-              }
-              case 'set_clipboard': {
-                if ((step.text !== undefined) === Boolean(step.fromHost)) {
-                  throw new Error('Provide either "text" or "fromHost: true" for set_clipboard.');
-                }
-                const val = step.fromHost ? await vscode.env.clipboard.readText() : step.text!;
-                if (step.paste) {
-                  await dm.pasteText(id, val);
-                } else {
-                  await dm.setClipboard(id, val);
-                }
-                if (step.submit) {
-                  await dm.pressButton(id, 'ENTER');
-                }
-                logLines.push(
-                  `${prefix} ${step.paste ? 'Pasted' : 'Set clipboard'} (${val.length} character(s))${step.submit ? ' + ENTER' : ''}`,
-                );
-                break;
-              }
-              case 'press_key': {
-                if (!step.key) {
-                  throw new Error('"key" is required for press_key.');
-                }
-                await dm.pressButton(id, step.key);
-                logLines.push(`${prefix} Pressed ${step.key}`);
-                break;
-              }
-              case 'open_url': {
-                if (!step.url) {
-                  throw new Error('"url" is required for open_url.');
-                }
-                await dm.openUrl(id, step.url);
-                logLines.push(`${prefix} Opened "${step.url}"`);
-                break;
-              }
-              case 'launch_app': {
-                if (!step.bundleId) {
-                  throw new Error('"bundleId" is required for launch_app.');
-                }
-                await dm.launchApp(id, {
-                  bundleId: step.bundleId,
-                  activity: step.activity,
-                  locales: step.locales,
-                });
-                logLines.push(`${prefix} Launched "${step.bundleId}"`);
-                break;
-              }
-              case 'terminate_app': {
-                if (!step.bundleId) {
-                  throw new Error('"bundleId" is required for terminate_app.');
-                }
-                await dm.terminateApp(id, step.bundleId);
-                logLines.push(`${prefix} Terminated "${step.bundleId}"`);
-                break;
-              }
-              case 'clear_app_data': {
-                if (!step.bundleId) {
-                  throw new Error('"bundleId" is required for clear_app_data.');
-                }
-                await dm.clearAppData(id, step.bundleId);
-                logLines.push(`${prefix} Cleared app data for "${step.bundleId}"`);
-                break;
-              }
-              case 'set_orientation': {
-                if (!step.orientation) {
-                  throw new Error('"orientation" is required for set_orientation.');
-                }
-                await dm.setOrientation(id, step.orientation);
-                logLines.push(`${prefix} Set orientation to ${step.orientation}`);
-                break;
-              }
-              case 'wait': {
-                const ms = Math.max(0, Math.min(30_000, step.durationMs ?? 500));
-                if (ms > 0) {
-                  await new Promise((r) => setTimeout(r, ms));
-                }
-                logLines.push(`${prefix} Waited ${ms}ms`);
-                break;
-              }
-              case 'get_ui_elements': {
-                const [size, tree] = await Promise.all([
-                  dm.screenSize(id),
-                  dm.uiText(id, Boolean(step.full)),
-                ]);
-                logLines.push(`${prefix} Captured UI snapshot (${size.width}x${size.height})`);
-                extraBlocks.push({
-                  type: 'text',
-                  text: `=== Step ${i + 1} UI Elements (${size.width}x${size.height}) ===\n${tree || '(empty UI tree)'}`,
-                });
-                break;
-              }
-              case 'get_screenshot': {
-                const [size, shot] = await Promise.all([
-                  dm.screenSize(id),
-                  dm.screenshot(id, {
-                    format: 'jpeg',
-                    maxSize: step.maxSize ?? 1024,
-                    quality: step.quality ?? 70,
-                  }),
-                ]);
-                logLines.push(`${prefix} Captured screenshot (${size.width}x${size.height})`);
-                extraBlocks.push({
-                  type: 'image',
-                  data: shot.base64,
-                  mimeType: 'image/jpeg',
-                });
-                break;
-              }
+            const outcome = await executeStep(dm, id, step, i + 1);
+            logLines.push(`${prefix} ${outcome.log}`);
+            if (outcome.extraBlock) {
+              extraBlocks.push(outcome.extraBlock);
             }
           } catch (stepErr) {
             hadError = true;
@@ -1506,17 +1319,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         url: z.string().describe('URL or deep link URI to open.'),
       },
     },
-    async ({ deviceId, url }) => {
-      try {
-        const id = dm.resolveTargetDeviceId(deviceId);
-        await dm.openUrl(id, url);
-        return {
-          content: [{ type: 'text', text: `Opened "${url}" on ${id}.` }],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
-    },
+    ({ deviceId, url }) => runSingle(deviceId, { action: 'open_url', url }),
   );
 
   server.registerTool(
@@ -1574,7 +1377,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
       annotations: { readOnlyHint: true },
     },
     async () => ({
-      content: [{ type: 'text', text: NIX_FLAKE_GUIDE_MD }],
+      content: [{ type: 'text', text: getNixFlakeGuide() }],
     }),
   );
 
@@ -1592,7 +1395,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
         {
           uri: uri.toString(),
           mimeType: 'text/markdown',
-          text: NIX_FLAKE_GUIDE_MD,
+          text: getNixFlakeGuide(),
         },
       ],
     }),
@@ -1611,7 +1414,7 @@ export function registerTools(server: McpServer, dm: DeviceManager, ui: McpUiBri
           role: 'user',
           content: {
             type: 'text',
-            text: NIX_FLAKE_GUIDE_MD,
+            text: getNixFlakeGuide(),
           },
         },
       ],
